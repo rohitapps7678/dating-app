@@ -181,23 +181,28 @@ def sync_purchase(purchase_token, user=None):
            .filter(google_purchase_token=purchase_token).first())
 
     if sub and user and sub.user_id != user.id:
-        raise GooglePlayError("This purchase belongs to another account")
+        raise GooglePlayError(
+            "This Google Play subscription is linked to a different app account. "
+            "To buy for this account, switch to another Google account in "
+            "the Play Store and try again.")
 
-    # Account binding. Play purchase ke saath jo obfuscated account id gayi
-    # thi wo logged-in user se match na kare toh pehle hum PAID purchase ko
-    # reject kar dete the (paisa kat jata tha, access nahi milta tha, aur
-    # unacknowledged purchase 3 din mein refund ho jaati thi).
-    # Ab: agar token kisi doosre user ke naam par pehle se claim NAHI hai, toh
-    # authenticated user ko claim karne dete hain (token sirf buyer ke device
-    # par hota hai). Already-claimed token ka check upar (sub.user_id) hi hai.
-    # Strict mode chahiye toh settings mein GOOGLE_PLAY_STRICT_ACCOUNT_BINDING = True.
-    if user and p["account_id"] and p["account_id"] != str(user.id):
+    # ✅ STRICT account binding (default): purchase sirf usi user ko milti hai
+    # jiske logged-in rehte hue khareedi gayi (app purchase ke time user.id ko
+    # Play ke obfuscatedAccountId mein bhejta hai). Id match na kare — ya
+    # purchase mein id ho hi na — toh reject. Doosre user ka already-claimed
+    # token upar (sub.user_id) wale check se rukta hai.
+    # (Sirf debugging ke liye settings mein GOOGLE_PLAY_STRICT_ACCOUNT_BINDING
+    # = False karke relax kiya ja sakta hai — production mein mat karo.)
+    if user and p["account_id"] != str(user.id):
         logger.warning(
             "Play account-id mismatch: purchase obfuscated id=%r, logged-in "
             "user id=%s (token ...%s)",
             p["account_id"], user.id, purchase_token[-6:])
-        if getattr(settings, "GOOGLE_PLAY_STRICT_ACCOUNT_BINDING", False):
-            raise GooglePlayError("This purchase belongs to another account")
+        if getattr(settings, "GOOGLE_PLAY_STRICT_ACCOUNT_BINDING", True):
+            raise GooglePlayError(
+                "This Google Play subscription is linked to a different app account. "
+                "To buy for this account, switch to another Google account in "
+                "the Play Store and try again.")
 
     owner = sub.user if sub else (user or _user_from_account_id(p["account_id"]))
     if owner is None:
