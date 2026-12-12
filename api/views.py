@@ -1109,30 +1109,54 @@ class SubscriptionPlansView(APIView):
         return Response({"plans": plans, "free_trial_days": FREE_TRIAL_DAYS})
 
 
+# Play se kitni der baad dobara poochna hai (jab tak user ke paas access hai).
+# RTDN (Pub/Sub) set na ho ya late aaye, tab bhi refund / revoke / expiry
+# ~10 min mein pakad li jaati hai.
+PLAY_RESYNC_AFTER = timedelta(minutes=10)
+
+
+def _refresh_play_subscription(user, has_access):
+    """
+    ✅ EXPIRY FIX: pehle Google se tabhi poochte the jab access NAHI tha.
+    Isliye refund / revoke / cancel-with-immediate-expiry (aur RTDN na aane
+    par har change) DB mein "paid" hi rehta tha jab tak purani expires_at
+    nahi aati. Ab access hone par bhi (PLAY_RESYNC_AFTER ke baad) re-sync.
+    """
+    now = timezone.now()
+    base = Subscription.objects.filter(
+        user=user, source="google_play", google_purchase_token__isnull=False)
+
+    if has_access:
+        target = (base.filter(status="paid", expires_at__gt=now)
+                  .order_by("-expires_at").first())
+        if target is None or now - target.updated_at < PLAY_RESYNC_AFTER:
+            return has_access
+    else:
+        # Shayad Play ne renew kar diya aur RTDN abhi nahi aaya.
+        target = base.order_by("-created_at").first()
+        if target is None:
+            return has_access
+
+    try:
+        google_play.sync_purchase(target.google_purchase_token, user=user)
+    except google_play.GooglePlayError as e:
+        logger.info("Play re-sync skipped for user %s: %s", user.id, e)
+    except Exception:
+        # status endpoint kabhi 500 na de — app lock/unlock isi par chalta hai
+        logger.exception("Play re-sync crashed for user %s", user.id)
+    return user_has_access(user)
+
+
 class SubscriptionStatusView(APIView):
     """
     App calls this on login / app-resume. First call for a brand-new user
-    also starts their 7-day trial (user_has_access → ensure_trial).
+    also starts their free trial (user_has_access → ensure_trial).
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
         has_access = user_has_access(request.user)
-
-        # Access nahi mila? Shayad Play ne renew kar diya aur RTDN abhi tak
-        # nahi aaya — last Play purchase ko Google se dobara check kar lo.
-        if not has_access:
-            last = (Subscription.objects
-                    .filter(user=request.user, source="google_play",
-                            google_purchase_token__isnull=False)
-                    .order_by("-created_at").first())
-            if last:
-                try:
-                    google_play.sync_purchase(
-                        last.google_purchase_token, user=request.user)
-                    has_access = user_has_access(request.user)
-                except google_play.GooglePlayError:
-                    pass
+        has_access = _refresh_play_subscription(request.user, has_access)
 
         sub = request.user.active_subscription
         return Response({
@@ -1161,11 +1185,20 @@ class VerifyGooglePurchaseView(APIView):
                 s.validated_data["purchase_token"], user=request.user)
         except google_play.GooglePlayError as e:
             return Response({"error": str(e)}, status=400)
+        except Exception:
+            logger.exception("Play verify crashed")
+            return Response(
+                {"error": "Could not verify the purchase right now. "
+                          "Please tap Restore purchase in a minute."},
+                status=503)
 
         if sub is None or not parsed["entitled"]:
-            return Response(
-                {"error": "Purchase is not active (pending, expired or refunded)."},
-                status=400)
+            if parsed.get("state") == "SUBSCRIPTION_STATE_PENDING":
+                msg = ("Your payment is still pending with Google Play. "
+                       "Premium will start automatically once it completes.")
+            else:
+                msg = "Purchase is not active (expired or refunded)."
+            return Response({"error": msg}, status=400)
 
         return Response({
             "message":      "Subscription activated!",

@@ -20,7 +20,7 @@ import logging
 import os
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
@@ -211,8 +211,23 @@ def sync_purchase(purchase_token, user=None):
             setattr(sub, k, v)
         sub.save()
     else:
-        sub = Subscription.objects.create(
-            google_purchase_token=purchase_token, **fields)
+        # ✅ RACE FIX: app ka /verify/ aur Google ka RTDN lagbhag ek saath
+        # aate hain. Dono ne "row nahi hai" dekha → dono create() →
+        # unique(google_purchase_token) IntegrityError → ek request 500 de
+        # deti thi aur app "activation failed" dikha deta tha, jabki row ban
+        # chuki hoti thi. Ab loser request existing row ko update kar leti hai.
+        try:
+            with transaction.atomic():
+                sub = Subscription.objects.create(
+                    google_purchase_token=purchase_token, **fields)
+        except IntegrityError:
+            sub = (Subscription.objects.select_for_update()
+                   .get(google_purchase_token=purchase_token))
+            if sub.user_id != owner.id:
+                raise GooglePlayError("This purchase belongs to another account")
+            for k, v in fields.items():
+                setattr(sub, k, v)
+            sub.save()
 
     if p["entitled"] and p["ack_pending"]:
         acknowledge(p["product_id"], purchase_token)
