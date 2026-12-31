@@ -1,4 +1,5 @@
 from django.urls import path
+from .voice import VoiceUploadURLView, VoicePlayURLView
 from rest_framework_simplejwt.views import TokenRefreshView
 from .views import (
     HealthView,
@@ -60,6 +61,9 @@ urlpatterns = [
     path("conversations/<int:conv_id>/messages/<int:message_id>/", MessageDeleteView.as_view(), name="message-delete"),
     path("conversations/<int:conv_id>/clear/",     ConversationClearView.as_view(),  name="conversation-clear"),
     path("conversations/<int:conv_id>/",           ConversationDeleteView.as_view(), name="conversation-delete"),
+
+    path("conversations/<int:conv_id>/voice/upload-url/", VoiceUploadURLView.as_view(), name="voice-upload"),
+    path("conversations/<int:conv_id>/voice/<int:message_id>/", VoicePlayURLView.as_view(), name="voice-play"),
 
     # ── BLOCK / REPORT ──
     path("block/",                 BlockView.as_view(),             name="block"),
